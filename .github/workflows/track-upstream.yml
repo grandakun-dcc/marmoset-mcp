@@ -3,21 +3,42 @@ on:
   schedule:
     - cron: '37 19 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check tests without publishing; sync updates main; rollback restores a checkpoint; resume retests a reverted update'
+        type: choice
+        options: [check, sync, rollback, resume]
+        default: check
+        required: true
+      expected:
+        description: 'Full current main SHA required for rollback and resume'
+        type: string
 
 permissions:
-  contents: write
-
+  contents: read
 concurrency:
   group: track-upstream
   cancel-in-progress: false
+env:
+  MODE: ${{ inputs.mode || 'sync' }}
+  EXPECTED: ${{ inputs.expected }}
+  GIT_AUTHOR_NAME: github-actions[bot]
+  GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+  GIT_COMMITTER_NAME: github-actions[bot]
+  GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
 
 jobs:
-  sync:
-    if: github.repository_owner == 'grandakun-dcc'
+  plan:
+    if: github.ref == 'refs/heads/main' && github.repository_owner == 'grandakun-dcc'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      tip: ${{ steps.plan.outputs.tip }}
+      tree: ${{ steps.plan.outputs.tree }}
+      parent: ${{ steps.plan.outputs.parent }}
     steps:
-      - name: Merge upstream into this fork without pushing upstream
+      - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -25,27 +46,145 @@ jobs:
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
           case "$repo" in
-            grandakun-dcc/maya-mcp) expected=GimbalGoats/GG_MayaMCP ;;
-            grandakun-dcc/substance-painter-mcp) expected=elliezu/SubstancePainterMCP ;;
-            grandakun-dcc/marmoset-mcp) expected=LandgrafRalle/toolbag-mcp ;;
-            *) echo "::error::Repository not configured"; exit 1 ;;
+            grandakun-dcc/maya-mcp) parent=GimbalGoats/GG_MayaMCP ;;
+            grandakun-dcc/substance-painter-mcp) parent=elliezu/SubstancePainterMCP ;;
+            grandakun-dcc/marmoset-mcp) parent=LandgrafRalle/toolbag-mcp ;;
+            grandakun-dcc/mcp-for-blender) parent=ahujasid/mcp-for-blender ;;
+            *) exit 1 ;;
           esac
-          parent=$(gh api "repos/$repo" --jq '.parent.full_name')
-          [[ "$parent" == "$expected" ]] || { echo "::error::Parent changed"; exit 1; }
-          sha=$(gh api "repos/$parent/git/ref/heads/main" --jq '.object.sha')
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          ahead=$(gh api "repos/$repo/compare/main...$sha" --jq '.ahead_by')
-          [[ "$ahead" =~ ^[0-9]+$ ]]
-          if [[ "$ahead" == 0 ]]; then
-            echo "Already contains $parent@$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          base="$GITHUB_SHA"
+          [[ "$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)" == "$base" ]]
+          subject=$(gh api "repos/$repo/commits/$base" --jq '.commit.message | split("\n")[0]')
+          if [[ "$MODE" == rollback || "$MODE" == resume ]]; then
+            [[ "$EXPECTED" == "$base" ]] || { echo "::error::Expected SHA does not match main"; exit 1; }
+          fi
+          if [[ "$MODE" == rollback ]]; then
+            [[ "$subject" =~ ^DCC-sync:[[:space:]][0-9]+-[0-9]+$ ]]
+            echo "base=$base" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # GitHub creates a normal merge or rejects the request on conflict.
-          # Never reset main, execute upstream code or write to the parent.
-          if ! gh api -X POST "repos/$repo/merges" -f base=main -f head="$sha" \
-              -f commit_message="Merge $parent@$sha into $repo" --silent; then
-            echo "::error::Merge blocked. Check conflicts, workflow changes and branch rules."
+          if [[ "$subject" == DCC-rollback:* ]]; then
+            if [[ "$MODE" == sync ]]; then
+              echo "Paused after rollback. Use resume to retest." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          elif [[ "$MODE" == resume ]]; then
+            echo "::error::Resume requires a rollback at main"; exit 1
+          fi
+          [[ "$(gh api "repos/$repo" --jq .parent.full_name)" == "$parent" ]]
+          tip=$(gh api "repos/$parent/git/ref/heads/main" --jq .object.sha)
+          [[ "$tip" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$MODE" == sync && "$(gh api "repos/$repo/compare/$base...$tip" --jq .ahead_by)" == 0 ]]; then
+            echo "Already contains $parent@$tip" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git init -q
+          git fetch -q --no-tags "https://github.com/$repo.git" "$base"
+          git fetch -q --no-tags "https://github.com/$parent.git" "$tip"
+          start="$base"
+          if [[ "$MODE" == resume ]]; then start=$(git rev-parse "$base^1"); fi
+          if ! git merge-tree --write-tree "$start" "$tip" > "$RUNNER_TEMP/merge"; then
+            echo "::error::Merge conflict. main is unchanged."
+            echo "Conflicts for $base and $tip. Resolve manually in the fork." >> "$GITHUB_STEP_SUMMARY"
+            sed 's/^/  /' "$RUNNER_TEMP/merge"
             exit 1
           fi
-          [[ "$(gh api "repos/$repo/compare/main...$sha" --jq '.ahead_by')" == 0 ]]
-          echo "Merged $ahead upstream commits from $parent@$sha" >> "$GITHUB_STEP_SUMMARY"
+          tree=$(head -1 "$RUNNER_TEMP/merge")
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          git diff --quiet "$base" "$tree" -- .github/workflows || {
+            echo "::error::Review upstream workflow changes manually"; exit 1;
+          }
+          printf 'base=%s\ntip=%s\ntree=%s\nparent=%s\n' "$base" "$tip" "$tree" "$parent" >> "$GITHUB_OUTPUT"
+          echo "Testing $base + $parent@$tip (tree $tree)" >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.tree != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Test the proposed tree without write credentials
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+          TIP: ${{ needs.plan.outputs.tip }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          PARENT: ${{ needs.plan.outputs.parent }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch -q --no-tags "https://github.com/$GITHUB_REPOSITORY.git" "$BASE"
+          git fetch -q --no-tags "https://github.com/$PARENT.git" "$TIP"
+          start="$BASE"
+          if [[ "$MODE" == resume ]]; then start=$(git rev-parse "$BASE^1"); fi
+          [[ "$(git merge-tree --write-tree "$start" "$TIP")" == "$TREE" ]]
+          git checkout -q --detach "$BASE"
+          git read-tree --reset -u "$TREE"
+          [[ "$(git write-tree)" == "$TREE" ]]
+          case "$GITHUB_REPOSITORY" in
+            */maya-mcp) python -m pip install -e '.[test]' ;;
+            */substance-painter-mcp) python -m pip install -e '.[dev]' ;;
+            */marmoset-mcp) python -m pip install -e . pytest ;;
+            */mcp-for-blender) python -m pip install -e . pytest pytest-asyncio ;;
+            *) exit 1 ;;
+          esac
+          python -m pytest -q --ignore=tests/integration --maxfail=3
+
+  publish:
+    needs: [plan, test]
+    if: >-
+      always() && !cancelled() && needs.plan.result == 'success' &&
+      ((inputs.mode == 'rollback' && needs.plan.outputs.base != '') ||
+       (inputs.mode != 'check' && needs.test.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Publish atomically or restore the verified first parent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.plan.outputs.base }}
+          TIP: ${{ needs.plan.outputs.tip }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          PARENT: ${{ needs.plan.outputs.parent }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          git init -q
+          git remote add origin "https://github.com/$repo.git"
+          git fetch -q --no-tags origin refs/heads/main
+          [[ "$(git rev-parse FETCH_HEAD)" == "$BASE" ]] || { echo "::error::main changed"; exit 1; }
+          gh auth setup-git
+          if [[ "$MODE" == rollback ]]; then
+            subject=$(git log -1 --format=%s "$BASE")
+            [[ "$BASE" == "$EXPECTED" && "$subject" =~ ^DCC-sync:[[:space:]]([0-9]+-[0-9]+)$ ]]
+            backup="refs/heads/sync-backups/${BASH_REMATCH[1]}"
+            git fetch -q --no-tags origin "$backup"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$(git rev-parse "$BASE^1")" ]]
+            git rev-parse --verify "$BASE^2"
+            TREE=$(git rev-parse "$BASE^1^{tree}")
+            new=$(git commit-tree "$TREE" -p "$BASE" -m "DCC-rollback: $BASE")
+            git merge-base --is-ancestor "$BASE" "$new"
+            git push --force-with-lease="refs/heads/main:$BASE" origin "$new:refs/heads/main"
+          else
+            [[ "$MODE" == sync || "$MODE" == resume ]]
+            [[ "$(gh api "repos/$PARENT/git/ref/heads/main" --jq .object.sha)" == "$TIP" ]]
+            git fetch -q --no-tags "https://github.com/$PARENT.git" "$TIP"
+            start="$BASE"
+            if [[ "$MODE" == resume ]]; then start=$(git rev-parse "$BASE^1"); fi
+            [[ "$(git merge-tree --write-tree "$start" "$TIP")" == "$TREE" ]]
+            git diff --quiet "$BASE" "$TREE" -- .github/workflows
+            id="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            new=$(git commit-tree "$TREE" -p "$BASE" -p "$TIP" -m "DCC-sync: $id" -m "Upstream $PARENT@$TIP")
+            git merge-base --is-ancestor "$BASE" "$new"
+            git push --atomic --force-with-lease="refs/heads/main:$BASE" origin "$BASE:refs/heads/sync-backups/$id" "$new:refs/heads/main"
+          fi
+          echo "Mode $MODE: $BASE → $new" >> "$GITHUB_STEP_SUMMARY"
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$new" ]]
+          [[ "$(gh api "repos/$repo/git/commits/$new" --jq .tree.sha)" == "$TREE" ]]
