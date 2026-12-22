@@ -1,0 +1,51 @@
+name: Sync upstream into main
+on:
+  schedule:
+    - cron: '37 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: track-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository_owner == 'grandakun-dcc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Merge upstream into this fork without pushing upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          case "$repo" in
+            grandakun-dcc/maya-mcp) expected=GimbalGoats/GG_MayaMCP ;;
+            grandakun-dcc/substance-painter-mcp) expected=elliezu/SubstancePainterMCP ;;
+            grandakun-dcc/marmoset-mcp) expected=LandgrafRalle/toolbag-mcp ;;
+            *) echo "::error::Repository not configured"; exit 1 ;;
+          esac
+          parent=$(gh api "repos/$repo" --jq '.parent.full_name')
+          [[ "$parent" == "$expected" ]] || { echo "::error::Parent changed"; exit 1; }
+          sha=$(gh api "repos/$parent/git/ref/heads/main" --jq '.object.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          ahead=$(gh api "repos/$repo/compare/main...$sha" --jq '.ahead_by')
+          [[ "$ahead" =~ ^[0-9]+$ ]]
+          if [[ "$ahead" == 0 ]]; then
+            echo "Already contains $parent@$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # GitHub creates a normal merge or rejects the request on conflict.
+          # Never reset main, execute upstream code or write to the parent.
+          if ! gh api -X POST "repos/$repo/merges" -f base=main -f head="$sha" \
+              -f commit_message="Merge $parent@$sha into $repo" --silent; then
+            echo "::error::Merge blocked. Check conflicts, workflow changes and branch rules."
+            exit 1
+          fi
+          [[ "$(gh api "repos/$repo/compare/main...$sha" --jq '.ahead_by')" == 0 ]]
+          echo "Merged $ahead upstream commits from $parent@$sha" >> "$GITHUB_STEP_SUMMARY"
