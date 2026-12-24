@@ -214,3 +214,14 @@ def test_background_grace_and_strict_no_focus(monkeypatch):
     client.ToolbagClient().call("status")
     assert grace_seen == [1.5]
     assert len(sent) == 3
+
+
+def test_minimized_foreground_still_needs_restore(monkeypatch):
+    from types import SimpleNamespace
+
+    api = SimpleNamespace(GetForegroundWindow=lambda: TOOLBAG, IsIconic=lambda hwnd: True)
+    monkeypatch.setattr(focus, "_user32", api, raising=False)
+    monkeypatch.setattr(focus, "IS_WINDOWS", True)
+    assert focus.foreground() is None
+    api.IsIconic = lambda hwnd: False
+    assert focus.foreground() == TOOLBAG

@@ -138,7 +138,10 @@ def find_toolbag() -> int | None:
 
 
 def foreground() -> int | None:
-    return _user32.GetForegroundWindow() if IS_WINDOWS else None
+    # Windows can retain a minimized HWND as foreground (SW_SHOWMINNOACTIVE).
+    # It still needs restoring if Toolbag stops ticking.
+    hwnd = _user32.GetForegroundWindow() if IS_WINDOWS else None
+    return hwnd if hwnd and not _user32.IsIconic(hwnd) else None
 
 
 def _last_input_tick() -> int | None:
