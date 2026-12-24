@@ -224,7 +224,7 @@ def holding() -> Iterator[None]:
 
 
 def hold_front(work: Callable[[], Any], job_state: Callable[[], str | None] | None = None,
-               poll_seconds: float = POLL_SECONDS) -> Any:
+               poll_seconds: float = POLL_SECONDS, *, grace: float | None = None) -> Any:
     """Run ``work()`` in a worker thread and bring Toolbag forward while it waits for Toolbag
     (see the module docstring for when). ``job_state`` returns None, "running" or "done" for
     this call's action as the plugin reports it. Returns the work's result, re-raises its
@@ -246,7 +246,7 @@ def hold_front(work: Callable[[], Any], job_state: Callable[[], str | None] | No
     worker = threading.Thread(target=_run, daemon=True, name="toolbag-mcp-call")
     worker.start()
     if not _holds:
-        worker.join(GRACE_SECONDS)
+        worker.join(GRACE_SECONDS if grace is None else grace)
     took = False          # this call brought Toolbag forward and still owes the focus back
     running_since = done_since = None
     last_try = float("-inf")

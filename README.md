@@ -19,9 +19,10 @@ Two parts, one package:
   HTTP and exposes the actions as MCP tools over stdio.
 
 On Windows Toolbag 5.00.7 the plugin yields to HTTP workers at periodic ticks.
-The matching client leaves focus alone by default. Check `health.background_dispatch`.
-The host still needs to deliver ticks. Minimized windows, modal dialogs and long operations
-can stall calls. Set `TOOLBAG_MCP_NO_FOCUS=0` to allow foreground activation.
+The matching client waits 1.5 seconds for a background reply before considering
+an idle-only foreground wakeup. A long-idle host can stop delivering callbacks.
+This does not resend the request. `health` never activates the window.
+Set `TOOLBAG_MCP_NO_FOCUS=1` to forbid activation even if callbacks stall.
 
 On other versions the server
 brings Toolbag forward while a call waits for it (Windows), but stays out of your way: it

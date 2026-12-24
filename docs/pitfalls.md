@@ -24,8 +24,10 @@ was checked before and after each request. All 80 calls succeeded.
 | scene_info | 257.0 | 250.2 |
 | read_batch (10 scene.info reads) | 254.6 | 257.2 |
 
-These samples cover idle scene reads. They do not predict throughput while baking,
-loading a large scene or displaying a modal dialog.
+These samples cover consecutive reads on an idle scene. After a longer pause a
+separate background request timed out and the host responded again on activation.
+The client now allows an idle-only wakeup after a 1.5 s background window. The
+samples do not predict throughput during baking, loading or modal dialogs.
 
 ## Running plugin code (5022)
 

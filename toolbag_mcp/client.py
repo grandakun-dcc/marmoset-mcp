@@ -227,8 +227,13 @@ class ToolbagClient:
         def _do():
             return self._request("POST", "/call", body, timeout=timeout + 15)
 
-        payload = (focus.hold_front(_do, lambda: job_state(job_id)) if self._activate()
-                   else _do())
+        if self.use_focus is False:
+            payload = _do()
+        else:
+            # An idle host can stop ticking. Wait for normal background dispatch
+            # first, then use the existing idle-only wakeup on the same request.
+            grace = None if self._activate() else 1.5
+            payload = focus.hold_front(_do, lambda: job_state(job_id), grace=grace)
         if not isinstance(payload, dict):
             raise PluginUnavailable("Unexpected answer from the plugin: %r" % (payload,))
         payload["roundtrip_ms"] = round((time.monotonic() - start) * 1000, 2)

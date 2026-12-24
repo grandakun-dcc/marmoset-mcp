@@ -188,3 +188,29 @@ def test_background_dispatch_tracks_host_and_respects_override(monkeypatch):
     assert client.ToolbagClient()._activate()
     state.clear()
     assert api._activate()
+
+
+def test_background_grace_and_strict_no_focus(monkeypatch):
+    monkeypatch.delenv("TOOLBAG_MCP_NO_FOCUS", raising=False)
+    state = {"port": 18770, "background_dispatch": True}
+    monkeypatch.setattr(client, "read_state", lambda: state)
+    grace_seen = []
+    sent = []
+
+    def hold(work, job_state, *, grace):
+        grace_seen.append(grace)
+        return work()
+
+    def send(*args, **kwargs):
+        sent.append(args)
+        return {"ok": True, "server": "toolbag-mcp"}
+
+    monkeypatch.setattr(focus, "hold_front", hold)
+    monkeypatch.setattr(client.ToolbagClient, "_request", send)
+    api = client.ToolbagClient()
+    api.call("status")
+    api.health()
+    monkeypatch.setenv("TOOLBAG_MCP_NO_FOCUS", "1")
+    client.ToolbagClient().call("status")
+    assert grace_seen == [1.5]
+    assert len(sent) == 3
