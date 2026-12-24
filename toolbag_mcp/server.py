@@ -23,8 +23,9 @@ from .client import PluginError, PluginUnavailable, ToolbagClient
 
 INSTRUCTIONS = """Controls a running Marmoset Toolbag 5 through the Toolbag MCP plugin.
 
-Start with `status`; if it fails the plugin is not running (in Toolbag: Plugins -> Toolbag
-MCP). Object references (`ref`, `refs`) are uids (int) or exact names (str); get them from
+Use `health` for connectivity without switching windows, `status` for live scene data,
+and `read_batch` for related queries in one round trip.
+Object references (`ref`, `refs`) are uids (int) or exact names (str); get them from
 `scene_list_objects`, `scene_tree` or `object_find`. Materials and bake projects are
 referenced by name; `baker` may be omitted when the scene has exactly one bake project.
 
@@ -75,6 +76,25 @@ async def _call(action: str, params: dict[str, Any] | None = None, timeout: floa
 
 
 # ---------------------------------------------------------------- diagnostics
+
+@server.tool(annotations=READ)
+async def health() -> dict[str, Any]:
+    """Check HTTP, queue depth and last timings without touching the scene or window focus.
+    A reply confirms the plugin transport only. Use status for live scene data."""
+    try:
+        return await anyio.to_thread.run_sync(client.health)
+    except PluginUnavailable as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@server.tool(annotations=READ)
+async def read_batch(requests: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run 1-32 reads in order. Each item has action and optional params. Allowed: status,
+    scene.info/list_objects/tree, selection.get, object.get/find/attributes,
+    material.list/get, baker.list/get, light.list, sky.get. Use dotted action names,
+    e.g. [{"action":"scene.info"},{"action":"material.get","params":{"name":"Skin"}}]."""
+    return await _call("read.batch", {"requests": requests})
+
 
 @server.tool(annotations=READ)
 async def status() -> dict[str, Any]:

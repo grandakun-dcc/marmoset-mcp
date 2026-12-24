@@ -95,7 +95,7 @@ def test_tool_catalogue_and_annotations():
 
     tools = anyio.run(go)
     names = {t.name for t in tools}
-    assert len(names) == 93
+    assert len(names) == 95
     assert {"status", "scene_load", "baker_bake", "material_set_cutout", "execute_python",
             "toolbag_quit", "light_create", "camera_set", "render_image", "timeline_set"} <= names
 
@@ -105,8 +105,25 @@ def test_tool_catalogue_and_annotations():
         return getattr(annotations, snake if hasattr(annotations, snake) else camel)
 
     by_name = {t.name: t for t in tools}
+    for name in ("health", "read_batch"):
+        assert hint(by_name[name], "read_only_hint", "readOnlyHint") is True
     assert hint(by_name["status"], "read_only_hint", "readOnlyHint") is True
     assert hint(by_name["toolbag_quit"], "destructive_hint", "destructiveHint") is True
     assert hint(by_name["baker_bake"], "destructive_hint", "destructiveHint") is False
     for tool in tools:
         assert tool.description, tool.name
+
+
+def test_health_and_batch_routes(monkeypatch):
+    monkeypatch.setattr(srv.client, "health", lambda: {"ok": True, "queued": 2})
+    assert _payload(_call_tool("health", {}))["queued"] == 2
+    calls = []
+
+    def send(action, params, timeout):
+        calls.append((action, params))
+        return {"result": {"results": [1, 2]}}
+
+    monkeypatch.setattr(srv.client, "call", send)
+    args = {"requests": [{"action": "scene.info"}, {"action": "status"}]}
+    assert _payload(_call_tool("read_batch", args))["results"] == [1, 2]
+    assert calls == [("read.batch", args)]

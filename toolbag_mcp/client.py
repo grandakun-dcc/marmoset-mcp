@@ -15,6 +15,7 @@ import os
 import secrets
 import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -74,8 +75,12 @@ def job_state(job_id: str) -> str | None:
             data = json.load(handle)
     except (OSError, ValueError):
         return None
-    if isinstance(data, dict) and data.get("id") == job_id:
-        return data.get("state")
+    if isinstance(data, dict):
+        if data.get("id") == job_id:
+            return data.get("state")
+        recent = data.get("recent")
+        if isinstance(recent, dict):
+            return recent.get(job_id)
     return None
 
 
@@ -192,17 +197,30 @@ class ToolbagClient:
 
         return focus.hold_front(_do) if self.use_focus else _do()
 
+    def health(self, timeout: float = 3.0) -> dict:
+        """HTTP only. Never activate the window or enqueue an mset operation."""
+        start = time.monotonic()
+        result = self._request("GET", "/", timeout=timeout)
+        if not result.get("ok") or result.get("server") != "toolbag-mcp":
+            raise PluginUnavailable("Invalid Toolbag health response")
+        result["roundtrip_ms"] = round((time.monotonic() - start) * 1000, 2)
+        return result
+
     def status(self, timeout: float = 5.0) -> dict:
         return self._get("/", timeout)
 
     def actions(self, timeout: float = 10.0) -> dict:
         return self._get("/actions", timeout)
 
-    def call(self, action: str, params: dict | None = None, timeout: float = 60.0) -> dict:
+    def call(self, action: str, params: dict | None = None, timeout: float = 60.0,
+             *, request_id: str | None = None) -> dict:
         """Run one action; returns the plugin's payload (``result``, ``log``, ``ms``).
         Raises PluginError when the action failed, PluginUnavailable when nothing answers."""
-        job_id = secrets.token_hex(8)
-        body = {"action": action, "params": params or {}, "timeout": timeout, "id": job_id}
+        start = time.monotonic()
+        job_id = request_id if request_id is not None else secrets.token_hex(8)
+        # Client and plugin run on the same host and share the monotonic clock.
+        body = {"action": action, "params": params or {}, "timeout": timeout, "id": job_id,
+                "deadline_monotonic": start + timeout}
 
         def _do():
             return self._request("POST", "/call", body, timeout=timeout + 15)
@@ -211,6 +229,7 @@ class ToolbagClient:
                    else _do())
         if not isinstance(payload, dict):
             raise PluginUnavailable("Unexpected answer from the plugin: %r" % (payload,))
+        payload["roundtrip_ms"] = round((time.monotonic() - start) * 1000, 2)
         if not payload.get("ok"):
             error = payload.get("error") or {}
             raise PluginError(error.get("type", "Error"), error.get("message", "unknown error"),

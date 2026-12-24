@@ -5,6 +5,17 @@ All notable changes to toolbag-mcp. The format follows [Keep a Changelog](https:
 
 ## [Unreleased]
 
+### Added
+
+- Probe the plugin with `health` without moving window focus. Use `read_batch` for up to
+  32 related queries. Frame callbacks handle queued reads in order when available.
+
+### Fixed
+
+- Guard against nested dispatch during scene changes, expired requests, repeated request
+  IDs, interrupted scripts and port conflicts on restart. Preserve preview recovery data
+  when a scene change fails.
+
 ### Changed
 
 - The Git repository is the release channel; the package is not on PyPI. The README installs

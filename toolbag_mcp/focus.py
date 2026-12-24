@@ -48,6 +48,7 @@ IDLE_SECONDS = 1.5     # no keyboard or mouse input for this long before Toolbag
 RELEASE_SECONDS = 0.5  # an action running this long gets along without focus: hand it back
 REPLY_SECONDS = 3.0    # after the action finished, wait this long for the answer in the background
 RETRY_SECONDS = 2.0    # a refused switch is tried again at most this often
+GRACE_SECONDS = 0.075  # let fast replies finish without changing the foreground
 POLL_SECONDS = 0.1
 
 if IS_WINDOWS:
@@ -244,6 +245,8 @@ def hold_front(work: Callable[[], Any], job_state: Callable[[], str | None] | No
 
     worker = threading.Thread(target=_run, daemon=True, name="toolbag-mcp-call")
     worker.start()
+    if not _holds:
+        worker.join(GRACE_SECONDS)
     took = False          # this call brought Toolbag forward and still owes the focus back
     running_since = done_since = None
     last_try = float("-inf")

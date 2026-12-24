@@ -33,6 +33,13 @@ import time
 import mset
 
 ACTIONS = {}
+
+# Only these reads may run on frame callbacks or inside a single read batch.
+FRAME_READS = frozenset({
+    "status", "scene.info", "scene.list_objects", "scene.tree", "selection.get",
+    "object.get", "object.find", "object.attributes", "material.list", "material.get",
+    "baker.list", "baker.get", "light.list", "sky.get",
+})
 STATE = {}  # filled by __main__: plugin_version, port, allow_python, calls, started
 
 
@@ -86,7 +93,23 @@ def run(name, params):
     except TypeError as exc:
         raise ActionError("%s: %s. Parameters: %s(%s)"
                           % (name, exc, name, _param_list(fn))) from None
-    return _jsonable(fn(*bound.args, **bound.kwargs))
+    result = fn(*bound.args, **bound.kwargs)
+    # Each batch item already went through run() with its own depth budget.
+    return result if name == "read.batch" else _jsonable(result)
+
+
+@action("read.batch")
+def read_batch(requests):
+    """Run 1-32 read actions in order in one callback. No writes or nested batches."""
+    if not isinstance(requests, list) or not 1 <= len(requests) <= 32:
+        raise ActionError("Expected 1-32 read requests")
+    results = []
+    for i, item in enumerate(requests):
+        if (not isinstance(item, dict) or not isinstance(item.get("action"), str)
+                or item["action"] not in FRAME_READS or set(item) - {"action", "params"}):
+            raise ActionError("Invalid read request at index %d" % i)
+        results.append(run(item["action"], item.get("params")))
+    return {"results": results}
 
 
 # ---------------------------------------------------------------- helpers
@@ -370,7 +393,6 @@ def prepare_scene_op(name, params):
     except TypeError as exc:
         raise ActionError("%s: %s. Parameters: %s(%s)"
                           % (name, exc, name, _param_list(fn))) from None
-    _SKEW_PREVIEW.clear()  # the materials it remembers belong to the scene being replaced
     if name == "scene.new":
         return mset.newScene
     path = _existing_file(bound.arguments["path"])

@@ -91,13 +91,41 @@ Another port: `install --port 18771` writes it to `~/.toolbag-mcp/config.json`; 
 window has a port field too. The plugin writes its port and per-start token to
 `~/.toolbag-mcp/plugin.json`, which the server reads for every call.
 
+## Connection and dispatch
+
+Use `health` for a focus-free HTTP probe. It reports the queue length, active action,
+last completed action with queue and execution times, and HTTP round-trip time in ms.
+Use `status` to check the scene. HTTP can respond while scene callbacks are paused.
+Toolbag can also throttle its HTTP thread while in the background.
+
+`read_batch` accepts up to 32 allowlisted reads in one request. For example:
+
+```json
+{"requests": [{"action": "scene.info"}, {"action": "material.list"}]}
+```
+
+Frame callbacks process at most one read request per frame in FIFO order. Periodic
+callbacks still handle all actions. Set `TOOLBAG_MCP_FRAME_READS=0` before starting
+Toolbag to use periodic dispatch alone. The plugin leaves an existing frame handler
+in place. Check `health.frame_reads` for the registration result.
+
+The client gives fast requests 75 ms to complete before trying to activate Toolbag.
+Set `TOOLBAG_MCP_NO_FOCUS=1` on the client to disable activation. The updated client sends a
+same-host monotonic deadline covering transport and queueing. Legacy requests without a deadline start their timeout at the plugin.
+Once execution starts, a timeout cannot cancel the action.
+
+The plugin rejects duplicate IDs while queued, running, or among its latest 32
+tracked IDs. Python callers can supply `request_id` to `ToolbagClient.call` to
+reuse an ID. Separate MCP calls generate fresh IDs. Check the scene before retrying
+a write after a lost reply. A plugin reload clears the in-memory history.
+
 ## Tools
 
 Tool names as the client sees them, by family:
 
 | Family | Tools |
 |---|---|
-| Diagnostics | `status`, `capabilities`, `preferences_get`, `preferences_set` |
+| Diagnostics | `health`, `read_batch`, `status`, `capabilities`, `preferences_get`, `preferences_set` |
 | Scene and objects | `scene_info`, `scene_new`, `scene_load`, `scene_save`, `scene_list_objects`, `scene_tree`, `scene_import_model`, `scene_export`, `scene_bounds`, `object_get`, `object_find`, `object_rename`, `object_duplicate`, `object_delete`, `object_group`, `object_set_parent`, `object_set_visible`, `object_set_transform`, `object_attributes`, `object_set_attributes`, `object_create`, `selection_get`, `selection_set`, `selection_clear`, `camera_frame`, `mesh_set_backfaces` |
 | Materials | `material_list`, `material_get`, `material_create`, `material_duplicate`, `material_delete`, `material_assign`, `material_set_group`, `material_set_subroutine`, `material_set_field`, `material_set_texture`, `material_set_cutout`, `material_import`, `material_export` |
 | Baker | `baker_list`, `baker_get`, `baker_create`, `baker_add_group`, `baker_quick_load`, `baker_set_settings`, `baker_set_maps`, `baker_set_cage`, `baker_set_visible`, `baker_isolate`, `baker_bake`, `baker_bake_psd`, `baker_bake_to`, `baker_map_path`, `baker_load_preset`, `baker_save_preset`, `baker_set_texture_set`, `baker_set_udim_tile`, `baker_replace_low`, `baker_skew_preview`, `baker_skew_clear_preview`, `baker_skew_apply` |

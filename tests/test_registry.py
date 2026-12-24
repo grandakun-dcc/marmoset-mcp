@@ -124,3 +124,22 @@ def test_scene_operations_are_prepared_two_phased(actions, tmp_path):
     assert calls == []
     operation()
     assert calls == [(str(scene), False)]
+
+
+@pytest.mark.parametrize("requests", [
+    [], [{"action": "scene.new"}], [{"action": "python.exec"}],
+    [{"action": "toolbag.quit"}], [{"action": "read.batch"}], [{"action": "status"}] * 33,
+])
+def test_batch_rejects_non_reads_and_bad_sizes(actions, requests):
+    with pytest.raises(actions.ActionError):
+        actions.run("read.batch", {"requests": requests})
+
+
+def test_batch_preserves_deep_tree(actions):
+    node = None
+    for i in range(7):
+        node = actions.fake.SceneObject(name="N%d" % i, parent=node)
+    params = {"root": "N0", "depth": 6}
+    single = actions.run("scene.tree", params)
+    batch = actions.run("read.batch", {"requests": [{"action": "scene.tree", "params": params}]})
+    assert batch["results"] == [single]

@@ -5,7 +5,8 @@ How it works
 ------------
 * An HTTP server listens on 127.0.0.1:<port> (default 18770) in a background thread.
 * Requests are queued; ``mset.callbacks.onPeriodicUpdate`` drains the queue on Toolbag's
-  main thread, because ``mset`` is not thread safe. Scene operations (new, load) run as the
+  main thread. Frame ticks can take one allowlisted read from the head of the queue.
+  Scene operations (new, load) run as the
   last thing of a tick and report in the next one: Toolbag 5.02 crashes otherwise.
 * Toolbag runs these callbacks at full speed only while its window has focus; in the
   background a request waits seconds, minimized possibly for good. The MCP server brings
@@ -39,18 +40,19 @@ import contextlib
 import importlib
 import io
 import json
+import math
 import os
-import queue
 import secrets
 import sys
 import threading
 import time
 import traceback
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import mset
 
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.2.0"
 DEFAULT_PORT = 18770
 HEADER_MARK = "X-Toolbag-MCP"
 HEADER_TOKEN = "X-Toolbag-MCP-Token"
@@ -106,7 +108,7 @@ def _read_port():
 # ---------------------------------------------------------------- state and job queue
 
 class _Job(object):
-    __slots__ = ("action", "params", "id", "done", "result", "started")
+    __slots__ = ("action", "params", "id", "done", "result", "started", "queued", "deadline")
 
     def __init__(self, action, params, job_id=None):
         self.action = action
@@ -114,10 +116,17 @@ class _Job(object):
         self.id = job_id
         self.done = threading.Event()
         self.result = None
-        self.started = time.time()
+        self.queued = time.monotonic()
+        self.started = None
+        self.deadline = float("inf")
 
 
-_jobs = queue.Queue()
+_jobs = deque()
+_lock = threading.Lock()
+_dispatch = threading.Lock()
+_active = None
+_recent = {}
+_last = None
 _server = None
 _token = secrets.token_urlsafe(32)
 _port = _read_port()
@@ -137,18 +146,19 @@ STATE.update({
 def _run_job(job):
     """Runs one action on the main thread and wraps the outcome into the response payload."""
     out = io.StringIO()
-    started = time.time()
+    started = time.monotonic()
     payload = {"ok": True, "result": None}
     try:
         with contextlib.redirect_stdout(out):
             payload["result"] = tbmcp_actions.run(job.action, job.params)
     except tbmcp_actions.ActionError as exc:
         payload = {"ok": False, "error": {"type": "ActionError", "message": str(exc)}}
-    except Exception as exc:  # noqa: BLE001  (every failure must reach the client)
+    except (Exception, SystemExit, KeyboardInterrupt) as exc:
+        # Embedded scripts may exit or be interrupted without ending the host session.
         payload = {"ok": False, "error": {"type": type(exc).__name__, "message": str(exc),
                                           "traceback": traceback.format_exc()}}
     payload["log"] = out.getvalue()
-    payload["ms"] = int((time.time() - started) * 1000)
+    payload["ms"] = int((time.monotonic() - started) * 1000)
     return payload
 
 
@@ -158,18 +168,24 @@ def _mark(job, state):
     if not job.id:
         return
     try:
+        _recent[job.id] = state
+        if len(_recent) > 32:
+            del _recent[next(iter(_recent))]
         tmp = JOB_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump({"id": job.id, "action": job.action, "state": state,
-                       "pid": os.getpid()}, handle)
+                       "pid": os.getpid(), "recent": _recent}, handle)
         os.replace(tmp, JOB_FILE)
     except OSError:
         pass
 
 
 def _complete(job, payload):
-    global _calls
+    global _calls, _active, _last
+    payload["queue_ms"] = round((job.started - job.queued) * 1000, 2)
+    _last = {"action": job.action, "queue_ms": payload["queue_ms"], "run_ms": payload["ms"]}
     _mark(job, "done")
+    _active = None
     job.result = payload
     job.done.set()
     _calls += 1
@@ -183,14 +199,32 @@ _scene_job = None  # job whose scene operation ran in the previous tick
 _quit_pending = False
 
 
-def _drain():
+def _frame():
+    # Leave scene transitions, writes and quit entirely on periodic ticks.
+    if _jobs and _active is None and not _quit_pending and _server is not None:
+        _drain(frame=True)
+
+
+def _drain(frame=False):
+    # A scene operation can pump nested UI callbacks before it returns.
+    if not _dispatch.acquire(blocking=False):
+        return
+    try:
+        _dispatch_tick(frame)
+    finally:
+        _dispatch.release()
+
+
+def _dispatch_tick(frame):
     """Main-thread callback: execute every queued job.
 
     Scene operations (new, load) tear the scene down under the running callback, and
     Toolbag 5.02 crashes (access violation) when more Python runs in that same tick. So the
     Toolbag call is the last thing this tick does; the next tick reports the new scene.
     Quitting works the same way: answer first, quit in the next tick."""
-    global _scene_job, _quit_pending
+    global _scene_job, _quit_pending, _active
+    if _active is not None and (frame or _scene_job is None):
+        return
     if _quit_pending:
         _quit_pending = False
         print(LOG_PREFIX + "quitting Toolbag on request")
@@ -199,14 +233,25 @@ def _drain():
         return
     if _scene_job is not None:
         job, _scene_job = _scene_job, None
+        # The old scene's preview is irrelevant only after a successful transition.
+        tbmcp_actions._SKEW_PREVIEW.clear()
         payload = _run_job(_Job("scene.info", {}))
-        payload["ms"] = int((time.time() - job.started) * 1000)
+        payload["ms"] = int((time.monotonic() - job.started) * 1000)
         _complete(job, payload)
     while True:
-        try:
-            job = _jobs.get_nowait()
-        except queue.Empty:
-            return
+        with _lock:
+            if not _jobs:
+                return
+            job = _jobs[0]
+            if frame and job.action not in tbmcp_actions.FRAME_READS and job.action != "read.batch":
+                return
+            _jobs.popleft()
+            if time.monotonic() >= job.deadline:
+                job.result = _timeout(False)
+                job.done.set()
+                continue
+            job.started = time.monotonic()
+            _active = job
         if job.action == tbmcp_actions.QUIT_ACTION:
             _complete(job, {"ok": True, "result": {"quitting": True}, "log": "", "ms": 0})
             _quit_pending = True
@@ -214,31 +259,48 @@ def _drain():
         if job.action in tbmcp_actions.SCENE_ACTIONS:
             try:
                 operation = tbmcp_actions.prepare_scene_op(job.action, job.params)
-            except tbmcp_actions.ActionError as exc:
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
                 _complete(job, {"ok": False, "log": "", "ms": 0,
-                                "error": {"type": "ActionError", "message": str(exc)}})
+                                "error": {"type": type(exc).__name__, "message": str(exc)}})
                 continue
-            job.started = time.time()
-            _scene_job = job
             _mark(job, "running")
-            operation()
+            if time.monotonic() >= job.deadline:
+                _complete(job, _timeout(False))
+                continue
+            _scene_job = job
+            try:
+                operation()
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
+                _scene_job = None
+                _complete(job, {"ok": False, "log": "", "ms": 0,
+                                "error": {"type": type(exc).__name__, "message": str(exc)}})
             return
         _mark(job, "running")
-        _complete(job, _run_job(job))
+        _complete(job, _timeout(False) if time.monotonic() >= job.deadline else _run_job(job))
+        if frame:
+            return  # at most one queued request per frame
+
+
+def _timeout(started):
+    message = ("Action started and may still complete. Check its result before retrying."
+               if started else "Deadline expired. Action was not executed.")
+    return {"ok": False, "log": "", "ms": 0,
+            "error": {"type": "Timeout", "message": message}}
 
 
 def _fail_pending(message):
     while True:
-        try:
-            job = _jobs.get_nowait()
-        except queue.Empty:
-            return
-        job.result = {"ok": False, "error": {"type": "PluginStopped", "message": message},
-                      "log": "", "ms": 0}
-        job.done.set()
+        with _lock:
+            if not _jobs:
+                return
+            job = _jobs.popleft()
+            job.result = {"ok": False, "log": "", "ms": 0,
+                          "error": {"type": "PluginStopped", "message": message}}
+            job.done.set()
 
 
 def _status():
+    active = _active
     return {
         "ok": True,
         "server": "toolbag-mcp",
@@ -248,7 +310,10 @@ def _status():
         "pid": os.getpid(),
         "allow_python": bool(STATE.get("allow_python")),
         "calls": _calls,
-        "queued": _jobs.qsize(),
+        "queued": len(_jobs),
+        "frame_reads": _frame_reads,
+        "active": active.action if active else None,
+        "last": _last,
         "started": STATE.get("started"),
         "python": sys.version.split()[0],
     }
@@ -308,6 +373,11 @@ class _Handler(BaseHTTPRequestHandler):
             action = data["action"]
             params = data.get("params") or {}
             timeout = float(data.get("timeout", 60))
+            if not math.isfinite(timeout) or not 0 < timeout <= threading.TIMEOUT_MAX:
+                raise ValueError("invalid timeout")
+            deadline = float(data.get("deadline_monotonic", time.monotonic() + timeout))
+            if not math.isfinite(deadline):
+                raise ValueError("invalid deadline")
             job_id = data.get("id")
             if not isinstance(action, str) or not isinstance(params, dict):
                 raise ValueError("'action' must be a string and 'params' an object")
@@ -315,18 +385,29 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ValueError("'id' must be a string of 1 to 64 characters")
         except Exception as exc:  # noqa: BLE001
             return self._error(400, "BadRequest", str(exc))
-        if _server is None:
-            return self._error(503, "PluginStopped", "the plugin is shutting down")
         job = _Job(action, params, job_id)
-        _jobs.put(job)
-        if job.done.wait(timeout):
+        job.deadline = min(job.queued + timeout, deadline)
+        with _lock:
+            active = _active
+            if _server is not self.server:
+                error = (503, "PluginStopped", "the plugin is shutting down")
+            elif job_id and (job_id in _recent or (active and active.id == job_id)
+                             or any(pending.id == job_id for pending in _jobs)):
+                error = (409, "DuplicateRequest", "Request already accepted. Check its outcome.")
+            elif job.deadline <= time.monotonic():
+                error = (200, "Timeout", "Deadline expired. Action was not executed.")
+            else:
+                error = None
+                _jobs.append(job)
+        if error:
+            return self._error(*error)
+        if job.done.wait(max(0, job.deadline - time.monotonic())):
             return self._send(200, job.result)
-        return self._send(200, {
-            "ok": False, "log": "", "ms": int(timeout * 1000),
-            "error": {"type": "Timeout", "message": (
-                "No result after %.0f s. Toolbag runs plugin code at full speed only while its "
-                "window has focus, and not at all while it is minimized or busy; the action "
-                "still completes later, its result is discarded." % timeout)}})
+        with _lock:
+            if not job.done.is_set() and job.started is None:
+                _jobs.remove(job)
+            result = job.result or _timeout(job.started is not None)
+        return self._send(200, result)
 
     def log_message(self, fmt, *args):
         pass  # keep Toolbag's log clean
@@ -387,8 +468,7 @@ def _start_server(port):
     srv.stop_event = threading.Event()
 
     def _serve():
-        # Toolbag 5.007's embedded Python can stall in serve_forever's selector even when
-        # the listening socket is ready. handle_request uses the socket timeout directly.
+        # Recreate the selector per request and check the stop flag between requests.
         while not srv.stop_event.is_set():
             srv.handle_request()
 
@@ -402,7 +482,7 @@ def _start_server(port):
     print(LOG_PREFIX + "listening on 127.0.0.1:%d (plugin %s)" % (port, PLUGIN_VERSION))
 
 
-def _stop_server(window_alive=True):
+def _stop_server(window_alive=True, *, restarting=False):
     global _server
     srv = _server
     _server = None
@@ -415,7 +495,10 @@ def _stop_server(window_alive=True):
             srv.worker.join(1.5)
             srv.server_close()
 
-        threading.Thread(target=_close, daemon=True).start()
+        if restarting:
+            _close()  # release the listener before binding the same port
+        else:
+            threading.Thread(target=_close, daemon=True).start()
         if window_alive:
             _lbl_status.text = "Stopped"
         print(LOG_PREFIX + "stopped.")
@@ -426,7 +509,10 @@ def _on_restart():
     if not 1024 <= port <= 65535:
         _lbl_status.text = "Port must be between 1024 and 65535"
         return
-    _stop_server()
+    if _active is not None or _quit_pending:
+        _lbl_status.text = "Busy. Retry after the current action completes."
+        return
+    _stop_server(restarting=True)
     try:
         _start_server(port)
     except OSError as exc:
@@ -443,13 +529,15 @@ def _on_shutdown():
     # Also reached through the window's close button, when Toolbag is already tearing the
     # window down: touching a label then crashes Toolbag (access violation). Unhook the
     # callbacks first so no later tick reaches the dead window either.
-    for name in ("onPeriodicUpdate", "onShutdownPlugin"):
+    for name in ("onPeriodicUpdate", "onFrameUpdate", "onShutdownPlugin"):
         try:
-            setattr(mset.callbacks, name, None)
+            if name != "onFrameUpdate" or getattr(mset.callbacks, name, None) is _frame:
+                setattr(mset.callbacks, name, None)
         except Exception:  # noqa: BLE001
             pass
     try:
-        tbmcp_actions.skew_preview_restore()
+        if _scene_job is None:
+            tbmcp_actions.skew_preview_restore()
     except Exception:  # noqa: BLE001  (the scene may be gone already)
         pass
     _stop_server(window_alive=False)
@@ -496,8 +584,15 @@ _window.addElement(_btn_stop)
 
 # ---------------------------------------------------------------- start
 
-# Only onPeriodicUpdate ("a few times per second"). onFrameUpdate is deliberately not used:
-# one callback is enough, and only one plugin may own these callbacks anyway.
+# Keep an existing frame handler intact. Periodic ticks can service all requests.
+_frame_reads = False
+if os.environ.get("TOOLBAG_MCP_FRAME_READS", "1") != "0":
+    try:
+        if getattr(mset.callbacks, "onFrameUpdate", None) is None:
+            mset.callbacks.onFrameUpdate = _frame
+            _frame_reads = True
+    except (AttributeError, RuntimeError, TypeError):
+        pass  # periodic dispatch remains available on older hosts
 mset.callbacks.onPeriodicUpdate = _drain
 mset.callbacks.onShutdownPlugin = _on_shutdown
 

@@ -22,6 +22,7 @@ class Desktop:
     """Foreground window, the user's idle time and a log of switches."""
 
     def __init__(self, monkeypatch, idle=10.0):
+        monkeypatch.setattr(focus, "GRACE_SECONDS", 0)
         self.fg = EDITOR
         self.idle = idle
         self.switches = []
@@ -56,6 +57,13 @@ def _job(states, result="ok"):
 
 def _call(work, job_state=None):
     return focus.hold_front(work, job_state, poll_seconds=0.01)
+
+
+def test_fast_reply_leaves_focus_alone(monkeypatch):
+    desk = Desktop(monkeypatch)
+    monkeypatch.setattr(focus, "GRACE_SECONDS", 0.075)
+    assert _call(lambda: "ok") == "ok"
+    assert desk.switches == []
 
 
 def test_idle_user_gets_toolbag_and_the_focus_back(monkeypatch):

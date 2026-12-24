@@ -32,8 +32,8 @@ build 5.03.
   tick** (access violation in toolbag.exe, 29.10.2026). Marmoset's own example calls
   `loadScene` at script top level only. The plugin runs these two calls as the very last
   statement of a tick and reports the new scene in the next tick (`plugin/__main__.py`,
-  `_drain`). `onFrameUpdate` is not used at all; `onPeriodicUpdate` ("a few times per
-  second") is enough.
+  `_drain`). Frame ticks only service allowlisted reads and skip both phases of scene
+  transitions and quitting. Periodic ticks remain authoritative for all writes.
 - **`newScene()` can still crash on a large scene** (30.10.2026, access violation at
   `toolbag.exe+0xaa8754`): a bake scene with 334 meshes and a 790 MB file, freshly loaded
   with skew masks, baked into two 4096 texture sets, then saved. Five `newScene` calls on
