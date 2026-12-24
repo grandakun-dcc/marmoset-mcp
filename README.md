@@ -18,7 +18,12 @@ Two parts, one package:
 - **The MCP server** (`toolbag_mcp`) that runs outside Toolbag, talks to the plugin over
   HTTP and exposes the actions as MCP tools over stdio.
 
-Toolbag runs plugin code at full speed only while its window has focus. So the server
+On Windows Toolbag 5.00.7 the plugin yields to HTTP workers at periodic ticks.
+The matching client leaves focus alone by default. Check `health.background_dispatch`.
+The host still needs to deliver ticks. Minimized windows, modal dialogs and long operations
+can stall calls. Set `TOOLBAG_MCP_NO_FOCUS=0` to allow foreground activation.
+
+On other versions the server
 brings Toolbag forward while a call waits for it (Windows), but stays out of your way: it
 switches only after 1.5 s without keyboard or mouse input, hands the focus back as soon as
 a longer action is running, and never takes it from a window you picked during the call.
@@ -111,7 +116,8 @@ in place. Check `health.frame_reads` for the registration result.
 
 The client gives fast requests 75 ms to complete before trying to activate Toolbag.
 Set `TOOLBAG_MCP_NO_FOCUS=1` on the client to disable activation. The updated client sends a
-same-host monotonic deadline covering transport and queueing. Legacy requests without a deadline start their timeout at the plugin.
+same-host monotonic deadline covering transport and queueing. Legacy requests without a
+deadline start their timeout at the plugin.
 Once execution starts, a timeout cannot cancel the action.
 
 The plugin rejects duplicate IDs while queued, running, or among its latest 32

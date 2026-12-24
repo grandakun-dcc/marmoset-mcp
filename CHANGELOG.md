@@ -12,6 +12,9 @@ All notable changes to toolbag-mcp. The format follows [Keep a Changelog](https:
 
 ### Fixed
 
+- On Windows Toolbag 5.00.7, leave the window in the background by default and give
+  HTTP workers time to run on periodic ticks. Skip the redundant TCP probe per call.
+
 - Guard against nested dispatch during scene changes, expired requests, repeated request
   IDs, interrupted scripts and port conflicts on restart. Preserve preview recovery data
   when a scene change fails.

@@ -122,7 +122,7 @@ def cmd_doctor(args) -> int:
             fail("%d Toolbag windows: several instances cannot share the plugin port, close "
                  "all but one" % len(windows))
         elif windows:
-            ok("Toolbag window found (focus handling active)")
+            ok("Toolbag window found")
         else:
             warn("no Toolbag window found: is Toolbag running?")
     else:
@@ -176,7 +176,7 @@ def cmd_call(args) -> int:
     except ValueError as exc:
         _say("params must be JSON: %s" % exc)
         return 2
-    client = ToolbagClient(use_focus=not args.no_focus)
+    client = ToolbagClient(use_focus=False if args.no_focus else None)
     try:
         payload = client.call(args.action, params, timeout=args.timeout)
     except PluginUnavailable as exc:

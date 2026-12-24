@@ -172,3 +172,19 @@ def test_dead_toolbag_is_named_as_such(monkeypatch, tmp_path):
     state_file.write_text(json.dumps({"token": "t", "port": 1, "pid": os.getpid()}))
     with pytest.raises(client.PluginUnavailable, match="busy"):
         client.ToolbagClient(use_focus=False).status()
+
+
+def test_background_dispatch_tracks_host_and_respects_override(monkeypatch):
+    monkeypatch.delenv("TOOLBAG_MCP_NO_FOCUS", raising=False)
+    state = {"port": 18770, "token": "test"}
+    monkeypatch.setattr(client, "read_state", lambda: state)
+    api = client.ToolbagClient()
+    assert api._activate()
+    state["background_dispatch"] = True
+    assert not api._activate()
+    assert client.ToolbagClient(use_focus=True)._activate()
+    assert client.ToolbagClient(port=18771)._activate()
+    monkeypatch.setenv("TOOLBAG_MCP_NO_FOCUS", "0")
+    assert client.ToolbagClient()._activate()
+    state.clear()
+    assert api._activate()

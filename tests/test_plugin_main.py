@@ -453,3 +453,15 @@ def test_scene_preview_retained_until_success(plugin, tmp_path, monkeypatch):
     plugin._drain()
     plugin._drain()
     assert not preview
+
+
+def test_legacy_background_dispatch_yields_to_http(plugin, monkeypatch):
+    pauses = []
+    monkeypatch.setattr(plugin, "_background_dispatch", True)
+    monkeypatch.setattr(plugin.time, "sleep", pauses.append)
+    plugin._jobs.append(plugin._Job("status", {}))
+    plugin._drain()
+    assert pauses == [0.002, 0.001]
+    assert plugin._status()["background_dispatch"]
+    plugin._write_state()
+    assert json.loads(Path(plugin.STATE_FILE).read_text())["background_dispatch"]

@@ -132,6 +132,7 @@ _token = secrets.token_urlsafe(32)
 _port = _read_port()
 _calls = 0
 _toolbag_version = mset.getToolbagVersion()  # read once on the main thread, served by GET /
+_background_dispatch = _toolbag_version == 5007
 STATE = tbmcp_actions.STATE
 STATE.update({
     "plugin_version": PLUGIN_VERSION,
@@ -188,6 +189,8 @@ def _complete(job, payload):
     _active = None
     job.result = payload
     job.done.set()
+    if _background_dispatch:
+        time.sleep(0.001)
     _calls += 1
     STATE["calls"] = _calls
     _lbl_calls.text = "Calls: %d" % _calls
@@ -210,6 +213,10 @@ def _drain(frame=False):
     if not _dispatch.acquire(blocking=False):
         return
     try:
+        if _background_dispatch and not frame and _server is not None:
+            # On Toolbag 5.00.7, yield the GIL so HTTP workers can accept
+            # and decode incoming requests before draining the main-thread queue.
+            time.sleep(0.002)
         _dispatch_tick(frame)
     finally:
         _dispatch.release()
@@ -312,6 +319,7 @@ def _status():
         "calls": _calls,
         "queued": len(_jobs),
         "frame_reads": _frame_reads,
+        "background_dispatch": _background_dispatch,
         "active": active.action if active else None,
         "last": _last,
         "started": STATE.get("started"),
@@ -441,6 +449,7 @@ def _write_state():
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump({"token": _token, "port": _port, "pid": os.getpid(),
                        "plugin_version": PLUGIN_VERSION, "toolbag_version": _toolbag_version,
+                       "background_dispatch": _background_dispatch,
                        "started": STATE.get("started")}, handle, indent=1)
         os.replace(tmp, STATE_FILE)
     except OSError as exc:

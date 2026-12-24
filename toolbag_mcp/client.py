@@ -137,8 +137,16 @@ class ToolbagClient:
         self.token = token
         if use_focus is None:
             switch = os.environ.get("TOOLBAG_MCP_NO_FOCUS", "").lower()
-            use_focus = switch not in ("1", "true", "yes")
+            if switch:
+                use_focus = switch not in ("1", "true", "yes")
         self.use_focus = use_focus
+
+    def _activate(self) -> bool:
+        if self.use_focus is not None:
+            return self.use_focus
+        # The MCP process may predate the host or survive a host restart.
+        port, _, state = self.endpoint()
+        return not (port == state.get("port") and state.get("background_dispatch"))
 
     def endpoint(self) -> tuple[int, str | None, dict[str, Any]]:
         state = read_state() or {}
@@ -150,12 +158,6 @@ class ToolbagClient:
         port, token, state = self.endpoint()
         if token is None:
             raise PluginUnavailable(NOT_RUNNING_HINT)
-        if not is_listening(port):
-            raise PluginUnavailable(_gone_hint(state) or (
-                "Nothing accepts connections on 127.0.0.1:%d. Toolbag may be busy (loading or "
-                "saving a large scene freezes the plugin, and waiting requests then fill the "
-                "port's queue): wait and retry. If it stays so, the plugin was stopped or hangs; "
-                "restart it, and if the port stays taken, restart Toolbag." % port))
         data = json.dumps(body).encode("utf-8") if body is not None else None
         request = urllib.request.Request(
             "http://127.0.0.1:%d%s" % (port, path), data=data, method=method,
@@ -181,13 +183,13 @@ class ToolbagClient:
             gone = _gone_hint(state)
             if gone:
                 raise PluginUnavailable("Toolbag went away during the call. " + gone) from exc
-            raise PluginUnavailable("Could not reach the plugin on port %d: %s"
+            raise PluginUnavailable("Plugin busy or unreachable on port %d: %s"
                                     % (port, exc)) from exc
 
     def holding_focus(self) -> contextlib.AbstractContextManager[None]:
         """``with client.holding_focus(): ...`` keeps Toolbag in front for all calls inside
         (no flashing per call) and hands the focus back once at the end."""
-        return focus.holding() if self.use_focus else contextlib.nullcontext()
+        return focus.holding() if self._activate() else contextlib.nullcontext()
 
     def _get(self, path: str, timeout: float) -> dict:
         # Toolbag slows down all plugin threads, the HTTP thread included, while its window is
@@ -195,7 +197,7 @@ class ToolbagClient:
         def _do():
             return self._request("GET", path, timeout=timeout)
 
-        return focus.hold_front(_do) if self.use_focus else _do()
+        return focus.hold_front(_do) if self._activate() else _do()
 
     def health(self, timeout: float = 3.0) -> dict:
         """HTTP only. Never activate the window or enqueue an mset operation."""
@@ -225,7 +227,7 @@ class ToolbagClient:
         def _do():
             return self._request("POST", "/call", body, timeout=timeout + 15)
 
-        payload = (focus.hold_front(_do, lambda: job_state(job_id)) if self.use_focus
+        payload = (focus.hold_front(_do, lambda: job_state(job_id)) if self._activate()
                    else _do())
         if not isinstance(payload, dict):
             raise PluginUnavailable("Unexpected answer from the plugin: %r" % (payload,))

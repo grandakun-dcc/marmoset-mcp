@@ -1,12 +1,33 @@
 <!-- Budget 15 KB. Verified traps of Toolbag's Python API and of running a plugin server; read before writing code against mset. Full? Split by topic (scene, materials, baker, render), do not append. -->
 # Pitfalls: Marmoset Toolbag's Python API and plugin servers
 
-Everything here was observed on Toolbag 5.0.2.2 (`getToolbagVersion()` = 5022) on Windows,
+Unless noted, observations are from Toolbag 5.0.2.2 (`getToolbagVersion()` = 5022) on Windows,
 either in this project (dates 29.10.2026) or in its private predecessor (dates in September
 and October 2026). "Docs" means https://marmoset.co/python/reference5.html, which describes
 build 5.03.
 
-## Running plugin code
+## Windows Toolbag 5.00.7 (5007)
+
+This build rejects assignment to `onFrameUpdate` with `AttributeError`. Periodic
+ticks arrived about every 250 ms. Letting the HTTP workers run for 2 ms before
+dispatch and 1 ms after completion allowed the client to leave the window inactive.
+The client sends one HTTP request without a separate TCP connection probe.
+
+Measured through the installed stdio server on an empty default scene (4 objects).
+Each cell is the median of 10 sequential requests, in milliseconds. Window state
+was checked before and after each request. All 80 calls succeeded.
+
+| Query | Unfocused | Minimized |
+| --- | ---: | ---: |
+| health | 250.1 | 249.7 |
+| status | 252.4 | 250.1 |
+| scene_info | 257.0 | 250.2 |
+| read_batch (10 scene.info reads) | 254.6 | 257.2 |
+
+These samples cover idle scene reads. They do not predict throughput while baking,
+loading a large scene or displaying a modal dialog.
+
+## Running plugin code (5022)
 
 - **Toolbag runs Python at full speed only while its window has focus.** Not just
   `onPeriodicUpdate`: a plugin's background threads slow down too, the HTTP thread
