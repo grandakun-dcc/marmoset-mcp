@@ -423,9 +423,9 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
-    # http.server defaults this to True; on Windows that lets a second plugin instance bind
-    # the same port silently, and requests then land in whichever instance. Fail loudly.
-    allow_reuse_address = False
+    # POSIX needs SO_REUSEADDR to restart after a response enters TIME_WAIT.
+    # On Windows it would also allow a second live listener to steal traffic.
+    allow_reuse_address = os.name == "posix"
     # While Toolbag is busy (loading a large scene) the plugin's threads stand still and new
     # connections wait in the socket's queue; with the default of 5 the port then refuses
     # connections and looks dead.
